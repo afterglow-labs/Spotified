@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 EVENT_PREFIX = 'SPOTIFIED_WEB_EVENT '
+SPOTIFY_LOGIN_REQUIRED = 'spotify_login_required'
 
 
 def normalize_names(names):
@@ -67,17 +68,20 @@ def main():
             LoginHandler.SESSION = LoginHandler.SESSION_BUILDER.create()
         else:
             from librespot.core import Session
-            credentials = LoginHandler.get_creds_from_file(Config.get_credentials_location())
+            path = Path(Config.get_credentials_location())
+            credentials = LoginHandler.get_creds_from_file(path) if path.stat().st_size else None
             try:
                 LoginHandler.login5_cred_login(credentials)
             except Session.SpotifyAuthenticationException as exc:
                 if str(exc) != 'BadCredentials':
                     raise
-                raise RuntimeError("Spotify rejected the server's saved login (BadCredentials). "
-                                   "Reconnect Spotify in Settings, then restart the download.") from exc
+                emit('error', code=SPOTIFY_LOGIN_REQUIRED, message="Spotify rejected the server's saved login "
+                     "(BadCredentials). Reconnect Spotify in Settings to resume queued downloads.")
+                return 1
         session = LoginHandler.SESSION
         if session is None:
-            raise RuntimeError('Spotify login is missing. Reconnect Spotify from Settings.')
+            emit('error', code=SPOTIFY_LOGIN_REQUIRED, message='Spotify login is missing. Reconnect Spotify in Settings.')
+            return 1
         Spotified.pace_session(session)
         Spotified.SESSION = session
         if Config.permit_client_api():

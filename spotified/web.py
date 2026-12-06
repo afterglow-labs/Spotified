@@ -7,7 +7,6 @@ import json
 import mimetypes
 import os
 from pathlib import Path
-import queue
 import re
 import secrets
 import signal
@@ -19,7 +18,7 @@ from http.cookies import SimpleCookie
 from urllib.parse import parse_qs, quote, urlsplit
 from uuid import uuid4
 
-from spotified.web_worker import EVENT_PREFIX, normalize_names
+from spotified.web_worker import EVENT_PREFIX, SPOTIFY_LOGIN_REQUIRED, normalize_names
 from spotified.web_library import Library
 from spotified.web_settings import Settings, validate_audio_options
 from spotified.web_auth import verify, set_credentials
@@ -32,6 +31,7 @@ MEDIA_EXTENSIONS = {'.ogg', '.mp3', '.m4a', '.opus', '.flac', '.wav'}
 TYPES = 'track|album|playlist|artist|episode|show|audiobook|chapter'
 TERMINAL = {'completed', 'previewed', 'partial', 'failed', 'cancelled', 'interrupted'}
 RESTARTABLE = {'partial', 'failed', 'cancelled', 'interrupted'}
+WAITING_FOR_SPOTIFY = 'Waiting for Spotify sign-in. This job will resume when you reconnect in Settings.'
 STATIC = Path(__file__).with_name('web_static')
 
 
@@ -89,7 +89,8 @@ class JobManager:
         self.settings = Settings(self.config_dir)
         self.catalog = SpotifyCatalog(self.config_dir)
         self.lock = threading.RLock()
-        self.pending = queue.Queue()
+        self.pending = threading.Condition(self.lock)
+        self.login_required = False
         self.stopping = threading.Event()
         self.process = None
         self.active_id = None
@@ -102,7 +103,10 @@ class JobManager:
                 raise ValueError('Invalid browser job history')
             for job in self.jobs:
                 job['names'] = normalize_names(job.get('names'))
-                if job['status'] not in TERMINAL:
+                if job['status'] == 'queued' and job.get('waiting_for_spotify'):
+                    self.login_required = True
+                    job['message'] = WAITING_FOR_SPOTIFY
+                elif job['status'] not in TERMINAL:
                     job.update(status='interrupted', message='Interrupted by a server restart. Choose Restart to try again.')
             self._save()
         config_path = self.config_dir / 'config.json'
@@ -158,7 +162,7 @@ class JobManager:
             settings.update(DOWNLOAD_FORMAT=codec, DOWNLOAD_QUALITY=quality, TRANSCODE_BITRATE=bitrate)
             if restart_of:
                 settings.update(SKIP_EXISTING=True)
-            if sum(job['status'] not in TERMINAL for job in self.jobs) >= 30:
+            if not (login and self.login_required) and sum(job['status'] not in TERMINAL for job in self.jobs) >= 30:
                 raise ValueError('The queue is full. Wait for a download to finish.')
             job = {'id': uuid4().hex, 'urls': urls, 'format': codec, 'preview': preview,
                    'quality': quality, 'bitrate': bitrate,
@@ -169,11 +173,15 @@ class JobManager:
             if restart_of:
                 job.update(restart_of=restart_of, message='Restart queued; already saved tracks will be skipped.')
             if login:
-                job.update(login_mode=mode, callback_port=port, message='Waiting to connect to Spotify. Finish or cancel earlier downloads first.')
+                job.update(login_mode=mode, callback_port=port, message='Waiting to connect to Spotify.')
+                if not self.login_required:
+                    job['message'] += ' Finish or cancel earlier downloads first.'
+            elif self.login_required:
+                job.update(waiting_for_spotify=True, message=WAITING_FOR_SPOTIFY)
             self.jobs = [j for j in self.jobs if j['status'] not in TERMINAL] + [j for j in self.jobs if j['status'] in TERMINAL][-99:]
             self.jobs.insert(0, job)
             self._save()
-            self.pending.put(job['id'])
+            self.pending.notify()
             return {k: v for k, v in job.items() if k != 'settings'}
 
     def import_selection(self, payload):
@@ -240,12 +248,29 @@ class JobManager:
                 return
             job.update(status='cancelled', message='Cancelled', finished_at=timestamp())
             job.pop('login_url', None)
+            job.pop('waiting_for_spotify', None)
             process = self.process if self.active_id == identifier else None
             self._save()
         kill_process(process)
 
     def _command(self):
         return [sys.executable, '-u', '-m', 'spotified.web_worker', '--config-dir', str(self.config_dir)]
+
+    def _hold_downloads(self):
+        self.login_required = True
+        for job in self.jobs:
+            if job['status'] == 'queued' and job.get('kind') != 'login':
+                job.update(waiting_for_spotify=True, message=WAITING_FOR_SPOTIFY)
+        self._save()
+
+    def _spotify_connected(self):
+        self.account = {'status': 'connected', 'message': 'Spotify connected'}
+        if self.login_required:
+            self.login_required = False
+            for job in self.jobs:
+                if job['status'] == 'queued' and job.get('waiting_for_spotify'):
+                    job['message'] = 'Spotify connected. Waiting in queue.'
+            self.pending.notify()
 
     def _check_login(self):
         process = self.popen(self._command() + ['--check-login'], stdout=subprocess.PIPE,
@@ -255,6 +280,7 @@ class JobManager:
         try:
             output, _ = process.communicate(timeout=45)
             connected = False
+            login_required = False
             error = 'Spotify could not connect. Reconnect from Settings.'
             for line in output.splitlines():
                 if line.startswith(EVENT_PREFIX):
@@ -262,9 +288,14 @@ class JobManager:
                     connected |= event.get('kind') == 'account'
                     if event.get('kind') == 'error':
                         error = event.get('message', error)
+                        login_required = event.get('code') == SPOTIFY_LOGIN_REQUIRED
             with self.lock:
-                self.account = {'status': 'connected' if connected and process.returncode == 0 else 'error',
-                                'message': 'Spotify connected' if connected and process.returncode == 0 else error}
+                if connected and process.returncode == 0:
+                    self._spotify_connected()
+                else:
+                    self.account = {'status': 'error', 'message': error}
+                    if login_required:
+                        self._hold_downloads()
         except subprocess.TimeoutExpired:
             kill_process(process)
             with self.lock:
@@ -279,22 +310,24 @@ class JobManager:
         except Exception as exc:
             with self.lock:
                 self.account = {'status': 'error', 'message': str(exc)}
-        while not self.stopping.is_set():
-            try:
-                identifier = self.pending.get(timeout=0.5)
-            except queue.Empty:
-                continue
-            try:
-                self._run(identifier)
-            finally:
-                self.pending.task_done()
+        while True:
+            with self.pending:
+                job = self.pending.wait_for(lambda: self.stopping.is_set() or self._next_job())
+                if self.stopping.is_set():
+                    return
+            self._run(job['id'])
+
+    def _next_job(self):
+        return next((job for job in reversed(self.jobs) if job['status'] == 'queued'
+                     and (job.get('kind') == 'login' or not self.login_required)), None)
 
     def _run(self, identifier):
         process = None
         with self.lock:
-            job = next(j for j in self.jobs if j['id'] == identifier)
-            if job['status'] == 'cancelled' or self.stopping.is_set():
+            job = next((j for j in self.jobs if j['id'] == identifier), None)
+            if job is None or job['status'] != 'queued' or self.stopping.is_set():
                 return
+            job.pop('waiting_for_spotify', None)
             job.update(status='running', message='Connecting to Spotify…', started_at=timestamp())
             self.active_id = identifier
             self._save()
@@ -308,6 +341,7 @@ class JobManager:
         command += job['urls']
         outcome = None
         authenticated = False
+        login_required = False
         snapshot = self.config_dir / f"job-{identifier}.json"
         try:
             snapshot.write_text(json.dumps(job.get('settings', self.settings.raw())), encoding='utf-8')
@@ -331,7 +365,7 @@ class JobManager:
                         kind = event.get('kind')
                         if kind == 'account':
                             authenticated = True
-                            self.account = {'status': 'connected', 'message': 'Spotify connected'}
+                            self._spotify_connected()
                             job['message'] = 'Fetching metadata…'
                         elif kind == 'metadata':
                             job.update(total=event['total'], names=normalize_names(event.get('names')),
@@ -345,6 +379,7 @@ class JobManager:
                             job['logs'].append(event['message'])
                             if job.get('kind') == 'login' or not authenticated:
                                 self.account = {'status': 'error', 'message': event['message']}
+                                login_required = event.get('code') == SPOTIFY_LOGIN_REQUIRED
                     else:
                         # Never persist authorization URLs if an upstream error
                         # accidentally sends an interactive login prompt here.
@@ -352,7 +387,12 @@ class JobManager:
                         job['logs'] = list(deque([*job['logs'], line[:2000]], maxlen=200))
             code = process.wait()
             with self.lock:
-                if job['status'] != 'cancelled':
+                if login_required:
+                    if job['kind'] == 'download' and job['status'] != 'cancelled':
+                        job['status'] = 'queued'
+                        job.pop('started_at', None)
+                    self._hold_downloads()
+                if job['status'] == 'running':
                     if outcome and code == 0:
                         job.update(status=outcome['status'], completed=outcome['completed'], total=outcome['total'])
                         job['message'] = (f"Preview ready · {job['total']} tracks found" if job['preview'] else
@@ -371,7 +411,8 @@ class JobManager:
             kill_process(process)
             snapshot.unlink(missing_ok=True)
             with self.lock:
-                job['finished_at'] = timestamp()
+                if job['status'] in TERMINAL:
+                    job['finished_at'] = timestamp()
                 job.pop('login_url', None)
                 self.active_id = None
                 self.process = None
@@ -399,6 +440,8 @@ class JobManager:
 
     def close(self):
         self.stopping.set()
+        with self.pending:
+            self.pending.notify_all()
         self.streams.close()
         with self.lock:
             process = self.process

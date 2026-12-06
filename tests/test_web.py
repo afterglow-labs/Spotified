@@ -3,6 +3,7 @@ from io import BytesIO
 import json
 from pathlib import Path
 import threading
+from unittest.mock import Mock
 import wave
 
 from PIL import Image
@@ -10,6 +11,7 @@ import pytest
 import requests
 
 from spotified.web import JobManager, WebServer, spotify_urls
+from spotified.web_worker import EVENT_PREFIX, SPOTIFY_LOGIN_REQUIRED
 from spotified.web_auth import set_credentials, verify
 from spotified.web_settings import Settings, LAYOUTS
 
@@ -332,6 +334,103 @@ def test_failed_worker_exit_cannot_be_marked_completed(manager):
     manager._run(job['id'])
     assert manager.jobs[0]['status'] == 'failed'
     assert not list(manager.config_dir.glob('job-*.json'))
+
+
+def worker_process(*events, code=0):
+    output = ''.join(EVENT_PREFIX + json.dumps(event) + '\n' for event in events)
+    process = Mock(returncode=code, stdout=output.splitlines())
+    process.poll.return_value = process.wait.return_value = code
+    process.communicate.return_value = (output, None)
+    return process
+
+
+def test_rejected_download_waits_across_restart_and_runs_once_after_login(manager):
+    rejected = {'kind': 'error', 'code': SPOTIFY_LOGIN_REQUIRED, 'message': 'Reconnect Spotify in Settings.'}
+    connected = {'kind': 'account', 'connected': True}
+    completed = {'kind': 'result', 'status': 'completed', 'completed': 1, 'total': 1}
+    first = manager.add({'urls': TRACK, 'format': 'copy'})
+    manager.popen = Mock(return_value=worker_process(rejected, code=1))
+    manager._run(first['id'])
+    second = manager.add({'urls': TRACK, 'format': 'mp3'})
+    cancelled = manager.add({'urls': TRACK})
+    manager.cancel(cancelled['id'])
+    assert manager._next_job() is None
+    assert second['status'] == 'queued' and second['waiting_for_spotify']
+    held = next(j for j in manager.jobs if j['id'] == first['id'])
+    assert held['status'] == 'queued' and 'finished_at' not in held
+
+    reopened = JobManager(manager.config_dir, start=False)
+    reopened.popen = Mock(side_effect=[worker_process(rejected, code=1),
+                                       worker_process(connected, completed),
+                                       worker_process(connected, completed),
+                                       worker_process(connected, completed)])
+    reopened._check_login()
+    assert reopened._next_job() is None
+    signin = reopened.add({'mode': 'client', 'callback_port': 4381}, login=True)
+    assert reopened._next_job()['id'] == signin['id']
+    reopened._run(signin['id'])
+    for original in (first, second):
+        assert reopened._next_job()['id'] == original['id']
+        reopened._run(original['id'])
+        reopened._run(original['id'])
+    assert reopened._next_job() is None
+    assert reopened.popen.call_count == 4
+    statuses = {j['id']: j['status'] for j in reopened.jobs}
+    assert statuses == {first['id']: 'completed', second['id']: 'completed',
+                        cancelled['id']: 'cancelled', signin['id']: 'completed'}
+
+
+def test_full_waiting_queue_allows_signin_and_recovers_on_connected_startup(manager):
+    manager.popen = Mock(return_value=worker_process({'kind': 'error', 'code': SPOTIFY_LOGIN_REQUIRED,
+                                                      'message': 'Reconnect Spotify in Settings.'}, code=1))
+    manager._check_login()
+    jobs = [manager.add({'urls': TRACK}) for _ in range(30)]
+    with pytest.raises(ValueError, match='queue is full'):
+        manager.add({'urls': TRACK})
+    signin = manager.add({'mode': 'check'}, login=True)
+    manager._run(signin['id'])
+    assert manager._next_job() is None
+    reopened = JobManager(manager.config_dir, start=False)
+    reopened.popen = Mock(return_value=worker_process({'kind': 'account', 'connected': True}))
+    reopened._check_login()
+    assert reopened._next_job()['id'] == jobs[0]['id']
+
+
+def test_queue_worker_wakes_for_signin_then_download(manager, monkeypatch):
+    rejected = worker_process({'kind': 'error', 'code': SPOTIFY_LOGIN_REQUIRED}, code=1)
+    connected = {'kind': 'account', 'connected': True}
+    login = worker_process(connected, {'kind': 'result', 'status': 'completed', 'total': 0, 'completed': 0})
+    download = worker_process(connected, {'kind': 'result', 'status': 'completed', 'total': 1, 'completed': 1})
+    waiting = threading.Event()
+    downloaded = threading.Event()
+    wait = manager.pending.wait
+
+    def wait_for_work(timeout=None):
+        waiting.set()
+        return wait(timeout)
+
+    def finish_download():
+        downloaded.set()
+        return 0
+
+    monkeypatch.setattr(manager.pending, 'wait', wait_for_work)
+    download.wait.side_effect = finish_download
+    manager.popen = Mock(side_effect=[rejected, login, download])
+    first = manager.add({'urls': TRACK})
+    worker = threading.Thread(target=manager._work, daemon=True)
+    worker.start()
+    try:
+        assert waiting.wait(5)
+        manager.add({'mode': 'client'}, login=True)
+        assert downloaded.wait(5)
+    finally:
+        manager.close()
+        worker.join(5)
+    assert not worker.is_alive()
+    commands = [call.args[0] for call in manager.popen.call_args_list]
+    assert len(commands) == 3
+    assert '--check-login' in commands[0] and '--client-login' in commands[1] and TRACK in commands[2]
+    assert next(j for j in manager.jobs if j['id'] == first['id'])['status'] == 'completed'
 
 
 def test_saved_missing_track_names_do_not_break_client_state(manager):

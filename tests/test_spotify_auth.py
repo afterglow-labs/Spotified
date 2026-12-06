@@ -92,3 +92,4 @@ def test_saved_login_reports_spotify_rejection(tmp_path, monkeypatch, reason):
     kind, fields = events[-1]
     assert kind == 'error' and reason in fields['message']
     assert ('Reconnect Spotify in Settings' in fields['message']) == (reason == 'BadCredentials')
+    assert (fields.get('code') == web_worker.SPOTIFY_LOGIN_REQUIRED) == (reason == 'BadCredentials')
