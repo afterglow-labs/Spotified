@@ -5,7 +5,10 @@ import os
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import pytest
+from librespot.core import Keyexchange, Session
 
+from spotified import web_worker
+from spotified.config import LoginHandler
 from spotified.spotify_auth import callback_values, client_login
 
 AUTH = 'https://accounts.spotify.com/authorize?' + urlencode({
@@ -71,3 +74,21 @@ def test_client_login_failure_never_exchanges_a_token(result):
             client_login('fixture', [], 4381, emit, never, input_stream=stream, timeout=0.01)
     finally:
         os.close(write_fd)
+
+
+@pytest.mark.parametrize('reason', ['BadCredentials', 'PremiumAccountRequired'])
+def test_saved_login_reports_spotify_rejection(tmp_path, monkeypatch, reason):
+    def rejected(_):
+        failure = Keyexchange.APLoginFailed(error_code=Keyexchange.ErrorCode.Value(reason))
+        raise Session.SpotifyAuthenticationException(failure)
+
+    monkeypatch.setattr(web_worker.sys, 'argv', ['worker', '--check-login', '--config-dir', str(tmp_path)])
+    monkeypatch.setattr(web_worker.signal, 'signal', lambda *args: None)
+    monkeypatch.setattr(LoginHandler, 'get_creds_from_file', lambda _: {})
+    monkeypatch.setattr(LoginHandler, 'login5_cred_login', rejected)
+    events = []
+    monkeypatch.setattr(web_worker, 'emit', lambda kind, **fields: events.append((kind, fields)))
+    assert web_worker.main() == 1
+    kind, fields = events[-1]
+    assert kind == 'error' and reason in fields['message']
+    assert ('Reconnect Spotify in Settings' in fields['message']) == (reason == 'BadCredentials')

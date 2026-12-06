@@ -755,13 +755,13 @@ class Track(DLContent, HasArtists, HasGenres, IsAddable, IsFavoritable):
             # if file_has_content(lcr_path): return
             with open(lcr_path, 'w', encoding='utf-8') as file:
                 if Spotified.CONFIG.get_lyrics_header():
-                    lrc_header = [f"[ti: {self.name}]\n",
-                                  f"[ar: {self.artist_names(FORCE_STR=True)}]\n",
-                                  f"[al: {self.album.name}]\n",
-                                  f"[length: {self.duration_ms // 60000}:{(self.duration_ms % 60000) // 1000}]\n",
-                                  f"[by: Spotified v{Spotified.VERSION}]\n",
-                                  "\n"]
-                    file.writelines(lrc_header)
+                    file.write(f"[ti: {self.name}]\n[ar: {self.artist_names(FORCE_STR=True)}]\n")
+                    if self.album is not None:
+                        file.write(f"[al: {self.album.name}]\n")
+                    if self.duration_ms is not None:
+                        minutes, seconds = divmod(self.duration_ms // 1000, 60)
+                        file.write(f"[length: {minutes}:{seconds:02d}]\n")
+                    file.write(f"[by: Spotified v{Spotified.VERSION}]\n\n")
                 file.writelines(self.lyrics)
     
     def write_audio_tags(self, filepath: PurePath) -> None:
@@ -1403,7 +1403,7 @@ class Query(Container):
                 if not nonskipped: continue
                 downloadables.add(nonskipped.pop()) # prioritize parent album entry if present
                 dlc._clone_to.update(nonskipped)
-            downloadables = edge_zip(sorted(downloadables, key=lambda c: getattr(c[-1], DURATION_MS, 0)))
+            downloadables = edge_zip(sorted(downloadables, key=lambda c: getattr(c[-1], DURATION_MS, 0) or 0))
             if Spotified.CONFIG.get_download_parent_album():
                 downloadables = sorted(downloadables, key=lambda ps: getattr(getattr(ps[-1], ALBUM, None), URI, ""))
             self._main_items = downloadables

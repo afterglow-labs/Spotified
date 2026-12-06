@@ -66,8 +66,15 @@ def main():
             LoginHandler.SESSION_BUILDER.login_credentials = oauth.flow()
             LoginHandler.SESSION = LoginHandler.SESSION_BUILDER.create()
         else:
+            from librespot.core import Session
             credentials = LoginHandler.get_creds_from_file(Config.get_credentials_location())
-            LoginHandler.login5_cred_login(credentials)
+            try:
+                LoginHandler.login5_cred_login(credentials)
+            except Session.SpotifyAuthenticationException as exc:
+                if str(exc) != 'BadCredentials':
+                    raise
+                raise RuntimeError("Spotify rejected the server's saved login (BadCredentials). "
+                                   "Reconnect Spotify in Settings, then restart the download.") from exc
         session = LoginHandler.SESSION
         if session is None:
             raise RuntimeError('Spotify login is missing. Reconnect Spotify from Settings.')

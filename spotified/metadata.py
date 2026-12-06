@@ -172,8 +172,8 @@ class MetadataIO:
         
         duration                    : int               = resp.get(DURATION)
         duration_ms                 : int               = resp.get(DURATION_MS)
-        if duration or duration_ms:
-            self.duration_ms        : int               = safe_typecast(resp, DURATION if duration else DURATION_MS, int)
+        if duration is not None or duration_ms is not None:
+            self.duration_ms = safe_typecast(resp, DURATION if duration is not None else DURATION_MS, int)
         
         episodes                    : dict              = resp.get(EPISODES)
         if episodes:
@@ -754,8 +754,12 @@ class M3U8:
         
         with open(self.path, 'w', encoding='utf-8') as file:
             file.write("#EXTM3U\n\n")
-            for i, dlc, path in zip(range(len(dlcs)), dlcs, cont_paths):
-                file.write(f"#EXTINF:{dlc.duration_ms // 1000}, {dlc}\n" if dlc else f"# Missing {missing_name} {i+1}\n")
+            for index, (dlc, path) in enumerate(zip(dlcs, cont_paths), start=1):
+                if dlc is None:
+                    file.write(f"# Missing {missing_name} {index}\n")
+                else:
+                    seconds = dlc.duration_ms // 1000 if dlc.duration_ms is not None else -1
+                    file.write(f"#EXTINF:{seconds}, {dlc}\n")
                 file.write(f"{path}\n\n" if path else "# None\n\n")
         
         Printer.hashtaged(PrintChannel.MANDATORY, f'M3U8 CREATED FOR {self.name}\n' +

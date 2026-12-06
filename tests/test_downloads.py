@@ -8,8 +8,9 @@ import wave
 
 import pytest
 
-from spotified.api import DLContent, Track, Episode
+from spotified.api import DLContent, Episode, ParentStack, Query, Track
 from spotified.config import Config, Spotified, LogHandler
+from spotified.metadata import M3U8
 
 
 class InputStream(BytesIO):
@@ -34,6 +35,51 @@ def track(monkeypatch):
     track.name = 'Example'
     track.duration_ms = 1000
     return track
+
+
+def test_partial_playlist_with_unknown_duration_keeps_later_entries(tmp_path):
+    Config.Values.update(M3U8_LOCATION=str(tmp_path), M3U8_REL_PATHS=True)
+    query = Query('interrupted')
+    unknown = Track('track:unknown')
+    short = Track('track:short')
+    short.parse_metadata(None, {'duration_ms': 0})
+    saved = Track('track:saved')
+    saved.duration_ms = 2459
+    paths = [None, None, tmp_path / 'short.ogg', tmp_path / 'saved.ogg']
+    playlist = M3U8(paths, Track, query)
+    playlist.write([None, unknown, short, saved], paths)
+
+    entries = Path(playlist.path).read_text().splitlines()
+    assert f'#EXTINF:-1, {unknown}' in entries
+    assert f'#EXTINF:0, {short}' in entries
+    assert f'#EXTINF:2, {saved}' in entries
+    assert entries.count('# None') == 2
+    assert 'short.ogg' in entries and 'saved.ogg' in entries
+
+
+def test_download_queue_accepts_mixed_known_and_unknown_durations(track, monkeypatch):
+    Config.Values['OPTIMIZED_DOWNLOADING'] = True
+    query = Query('mixed')
+    unknown = Track('track:unknown')
+    query.requested_objs = [[unknown, track]]
+    monkeypatch.setattr(ParentStack, 'check_skippable', lambda self: False)
+    monkeypatch.setattr(Config, 'test_mode', lambda: True)
+    query.download()
+    assert set(query.recurse_DLC()) == {track, unknown}
+
+
+@pytest.mark.parametrize('duration,length', [(None, None), (0, '0:00'), (65000, '1:05')])
+def test_optional_lyrics_length(track, tmp_path, monkeypatch, duration, length):
+    Config.Values.update(LYRICS_TO_FILE=True, LYRICS_MD_HEADER=True, LYRICS_LOCATION=str(tmp_path))
+    track.duration_ms = duration
+    track.album = SimpleNamespace(name='Album')
+    monkeypatch.setattr(track, 'output_path', lambda *args: tmp_path / 'example.ogg')
+    monkeypatch.setattr(Spotified, 'invoke_url', lambda *args, **kwargs: {
+        'lyrics': {'syncType': 'UNSYNCED', 'lines': [{'words': 'Example line'}]}})
+    track.fetch_lyrics(ParentStack([track]))
+    lines = (tmp_path / 'example.lrc').read_text().splitlines()
+    assert 'Example line' in lines
+    assert [line for line in lines if line.startswith('[length:')] == ([f'[length: {length}]'] if length else [])
 
 
 def test_incomplete_stream_restarts_from_fresh_source(track, tmp_path, monkeypatch):
